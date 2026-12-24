@@ -31,6 +31,7 @@ from .const import (
     SIGNAL_NEW_ENDPOINTS,
     SIGNAL_UPDATE,
 )
+from .protocol import Signer, new_command_id, normalize
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -81,6 +82,7 @@ class ATSmartHub:
         self._user: str = entry.data[CONF_MQTT_USER]
         self._pass: str = entry.data[CONF_MQTT_PASS]
         self._use_local: bool = entry.data.get(CONF_LOCAL, True)
+        self._signer = Signer(self._pass)
 
         # id -> endpoint dict (metadata + latest state); serial -> unit metadata.
         self.endpoints: dict[str, dict] = {}
@@ -145,6 +147,7 @@ class ATSmartHub:
     # ── state ingestion (event loop) ─────────────────────────────────────────
     @callback
     def _process(self, serial: str, leaf: str, data: dict, *, local: bool = False) -> None:
+        data = normalize(data)
         if leaf == "status":
             unit = self.units.setdefault(serial, {})
             unit["online"] = str(data.get("status", "")).lower() == "online"
@@ -152,6 +155,11 @@ class ATSmartHub:
             return
 
         # leaf == "state"
+        self._signer.note(serial, data, lan=local)
+        # A Zigbee hub sends its state only to a socket that has proved it is
+        # the account's. "hi" is it asking.
+        if local and data.get("hi") == 1 and self._signer.signs(serial):
+            self.hass.async_create_task(self._introduce(serial))
         unit = self.units.setdefault(serial, {})
         unit["online"] = True
         unit["name"] = data.get("project") or unit.get("name") or serial
@@ -291,15 +299,24 @@ class ATSmartHub:
 
     async def async_send(self, serial: str, payload: dict[str, Any]) -> None:
         """Send a command, preferring the local link, falling back to the cloud."""
-        payload = {**payload, "owner": self.uid}
+        payload = {**payload, "owner": self.uid, "cid": new_command_id()}
         link = self._local.get(serial)
         if link and link.connected:
-            if await link.send(payload):
+            if self._signer.signs(serial):
+                # The cloud copy goes out too: the unit may have restarted and
+                # refuse this one. It runs a command it hears twice only once.
+                await link.send(self._signer.sign(serial, payload))
+            elif await link.send(payload):
                 return
         if self._client:
             self._client.publish(
                 f"{self.uid}/{serial}/set", json.dumps(payload), qos=1
             )
+
+    async def _introduce(self, serial: str) -> None:
+        link = self._local.get(serial)
+        if link:
+            await link.send(self._signer.sign(serial, {"action": "info"}))
 
     # ── local WebSocket links ────────────────────────────────────────────────
     def _ensure_local(self, serial: str, ip: str) -> None:
