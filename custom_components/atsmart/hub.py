@@ -9,17 +9,21 @@ control is instant locally and still works over the cloud when away.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
-from typing import Any, Callable
+from functools import partial
+from typing import Any
 
 import aiohttp
 import paho.mqtt.client as mqtt
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.entity import DeviceInfo
 
 from .const import (
     CONF_LOCAL,
@@ -28,46 +32,20 @@ from .const import (
     CONF_MQTT_USER,
     CONF_MQTT_PASS,
     CONF_UID,
+    DOMAIN,
+    MANUFACTURER,
     SIGNAL_NEW_ENDPOINTS,
     SIGNAL_UPDATE,
 )
-from .protocol import Signer, new_command_id, normalize
+from .endpoints import build, is_hub, zigbee_devices
+from .protocol import Signer, is_lan_address, new_command_id, normalize
 
 _LOGGER = logging.getLogger(__name__)
 
-
-def _pretty_button_name(raw: str) -> str:
-    """Mirrors the firmware's own prettyBtn() (atgenx_halo.ino) so a learned
-    key reads the same everywhere: "__ac_<id>_temp_24" -> "AC 24°", etc. A
-    plain name the app sent directly (no "__type_id_key" shape) passes
-    through unchanged."""
-    if not raw.startswith("__"):
-        return raw
-    s = raw[2:]
-    if "_" not in s:
-        return raw
-    t, rest = s.split("_", 1)
-    if "_" not in rest:
-        return raw
-    key = rest.split("_", 1)[1]
-    tl = {"ac": "AC", "rc": "Receiver", "tv": "TV"}.get(t, "Remote")
-    if key.startswith("num_"):
-        kl = key[4:]
-    elif key.startswith("temp_"):
-        kl = f"{key[5:]}°"
-    elif key.startswith("mode_"):
-        kl = key[5:]
-    elif key.startswith("fan_"):
-        kl = f"Fan {key[4:]}"
-    else:
-        kl = {
-            "power": "Power", "power_off": "Power Off", "source": "Source",
-            "mute": "Mute", "vol_up": "Vol +", "vol_dn": "Vol -",
-            "ch_up": "Ch +", "ch_dn": "Ch -", "ok": "OK", "up": "Up",
-            "down": "Down", "left": "Left", "right": "Right", "menu": "Menu",
-            "home": "Home", "back": "Back", "exit": "Exit",
-        }.get(key, key)
-    return f"{tl} {kl}"
+# How to say a device is behind another changed: the old way stops in 2027.8.
+_VIA_ID = "via_device_id" in inspect.signature(
+    dr.DeviceRegistry.async_get_or_create
+).parameters
 
 
 class ATSmartHub:
@@ -87,6 +65,8 @@ class ATSmartHub:
         # id -> endpoint dict (metadata + latest state); serial -> unit metadata.
         self.endpoints: dict[str, dict] = {}
         self.units: dict[str, dict] = {}
+        self._registered: dict[tuple, DeviceInfo] = {}
+        self._cloud = False  # is the broker link up
 
         self._client: mqtt.Client | None = None
         self._local: dict[str, "LocalLink"] = {}
@@ -106,6 +86,7 @@ class ATSmartHub:
             client = mqtt.Client(client_id=cid, clean_session=True)
         client.username_pw_set(self._user, self._pass)
         client.on_connect = self._on_connect
+        client.on_disconnect = self._on_disconnect
         client.on_message = self._on_message
         client.reconnect_delay_set(min_delay=1, max_delay=30)
         self._client = client
@@ -131,6 +112,15 @@ class ATSmartHub:
             return
         _LOGGER.info("ATSmart connected to broker as %s", self._user)
         client.subscribe([(f"{self.uid}/+/state", 0), (f"{self.uid}/+/status", 0)])
+        self.hass.loop.call_soon_threadsafe(self._set_cloud, True)
+
+    def _on_disconnect(self, *_args) -> None:
+        self.hass.loop.call_soon_threadsafe(self._set_cloud, False)
+
+    @callback
+    def _set_cloud(self, up: bool) -> None:
+        self._cloud = up
+        self._dispatch_update()
 
     def _on_message(self, _client, _userdata, msg) -> None:
         try:
@@ -141,12 +131,18 @@ class ATSmartHub:
             data = json.loads(msg.payload.decode(errors="ignore"))
         except (ValueError, UnicodeError):
             return
+        if not isinstance(data, dict):
+            return
         # Hop onto the HA event loop before touching HA internals.
-        self.hass.loop.call_soon_threadsafe(self._process, serial, leaf, data)
+        self.hass.loop.call_soon_threadsafe(
+            partial(self._process, serial, leaf, data, kept=bool(msg.retain))
+        )
 
     # ── state ingestion (event loop) ─────────────────────────────────────────
     @callback
-    def _process(self, serial: str, leaf: str, data: dict, *, local: bool = False) -> None:
+    def _process(
+        self, serial: str, leaf: str, data: dict, *, local: bool = False, kept: bool = False
+    ) -> None:
         data = normalize(data)
         if leaf == "status":
             unit = self.units.setdefault(serial, {})
@@ -161,16 +157,27 @@ class ATSmartHub:
         if local and data.get("hi") == 1 and self._signer.signs(serial):
             self.hass.async_create_task(self._introduce(serial))
         unit = self.units.setdefault(serial, {})
-        unit["online"] = True
+        # A report the broker kept is the unit's last word, not a sign that it is
+        # on now: its status says that.
+        if kept:
+            unit.setdefault("online", True)
+        else:
+            unit["online"] = True
+        if is_hub(data):
+            unit["devices"], unit["zb"] = zigbee_devices(data), data["zb"]
+        elif "zb" in unit:
+            # Without its device list a hub's numbers would read as a board's.
+            data["zb"] = unit["zb"]
         unit["name"] = data.get("project") or unit.get("name") or serial
         unit["board"] = data.get("board", unit.get("board", ""))
         unit["fw"] = str(data.get("fw", unit.get("fw", "")))
         ip = data.get("ip")
         if ip:
             unit["ip"] = ip
-            if self._use_local and not local:
+            if self._use_local and not local and is_lan_address(ip):
                 self._ensure_local(serial, ip)
 
+        self._register_devices(serial, data)
         new = self._rebuild_endpoints(serial, data)
         if new:
             async_dispatcher_send(
@@ -180,107 +187,101 @@ class ATSmartHub:
 
     def _rebuild_endpoints(self, serial: str, s: dict) -> list[dict]:
         """Update self.endpoints from a state doc; return newly-seen endpoints."""
-        names = s.get("names") if isinstance(s.get("names"), list) else []
-        found: list[tuple[str, dict]] = []
-
-        # Relays → switches (states[] indexed by relay ordinal).
-        for i, on in enumerate(s.get("states", []) or []):
-            found.append((f"{serial}:r{i}", {
-                "kind": "switch", "relay_index": i,
-                "name": names[i] if i < len(names) and names[i] else f"Switch {i + 1}",
-                "on": on is True,
-            }))
-
-        # Dimmers/fans → dimmable lights.
-        for d in s.get("dimmers", []) or []:
-            idx = d.get("index")
-            found.append((f"{serial}:dim{idx}", {
-                "kind": "light", "chan_index": idx,
-                "name": d.get("name") or f"Light {idx}",
-                "on": (d.get("value") or 0) > 0, "brightness": d.get("value") or 0,
-            }))
-        for d in s.get("fans", []) or []:
-            idx = d.get("index")
-            found.append((f"{serial}:dim{idx}", {
-                "kind": "light", "chan_index": idx, "fan": True,
-                "name": d.get("name") or f"Fan {idx}",
-                "on": (d.get("value") or 0) > 0, "brightness": d.get("value") or 0,
-            }))
-
-        # RGB → colour lights.
-        for r in s.get("rgbs", []) or []:
-            idx = r.get("index")
-            color = r.get("color") if isinstance(r.get("color"), list) else [0, 0, 0]
-            found.append((f"{serial}:rgb{idx}", {
-                "kind": "color", "chan_index": idx,
-                "name": r.get("name") or f"RGB {idx}",
-                "on": sum(int(c) for c in color[:3]) > 0, "rgb": color,
-            }))
-
-        # Shutters / curtains / rollers → covers.
-        for sh in s.get("shutters", []) or []:
-            idx = sh.get("index")
-            found.append((f"{serial}:sh{idx}", {
-                "kind": "cover", "chan_index": idx,
-                "name": sh.get("name") or f"Cover {idx}",
-                "state": sh.get("state") or "stop",
-            }))
-
-        # Sensors → read-only entities.
-        for se in s.get("sensors", []) or []:
-            idx = se.get("index")
-            stype = se.get("type")
-            name = se.get("name") or "Sensor"
-            if stype == "dht":
-                if "temp" in se:
-                    found.append((f"{serial}:temp{idx}", {
-                        "kind": "temperature", "name": f"{name} Temperature",
-                        "value": se.get("temp")}))
-                if "hum" in se:
-                    found.append((f"{serial}:hum{idx}", {
-                        "kind": "humidity", "name": f"{name} Humidity",
-                        "value": se.get("hum")}))
-            elif stype == "analog":
-                found.append((f"{serial}:an{idx}", {
-                    "kind": "analog", "name": name, "value": se.get("value")}))
-            elif stype == "digital":
-                found.append((f"{serial}:dig{idx}", {
-                    "kind": "contact", "name": name,
-                    "detected": se.get("value") in (True, 1)}))
-
-        # Learned IR/RF buttons (IR/RF hub boards, e.g. atgenx_halo) — one-shot
-        # "press it, it replays that key" entities. This is the ONLY endpoint
-        # kind a board like that reports (no states/dimmers/sensors), so
-        # without this branch the whole device produced zero entities and
-        # never showed up in HA at all.
-        for btn in s.get("buttons", []) or []:
-            raw = btn.get("name")
-            if not raw:
-                continue
-            found.append((f"{serial}:btn:{raw}", {
-                "kind": "button", "send_name": raw,
-                "name": _pretty_button_name(raw),
-            }))
-
         new_eps: list[dict] = []
-        for eid, ep in found:
-            ep.update({"id": eid, "serial": serial})
-            is_new = eid not in self.endpoints
-            self.endpoints[eid] = ep
-            if is_new:
+        seen: set[str] = set()
+        for ep in build(serial, s, self.hass.config.language):
+            eid = ep["id"]
+            seen.add(eid)
+            old = self.endpoints.get(eid)
+            if old is None:
+                self.endpoints[eid] = ep
                 new_eps.append(ep)
+            else:
+                # In place: a kind an input turns out to be later stays as it was
+                # added, since an entity can't change platform.
+                old.update({k: v for k, v in ep.items() if k != "kind"}, gone=False)
+        devices = zigbee_devices(s)
+        for eid, ep in self.endpoints.items():
+            if ep["serial"] != serial or eid in seen:
+                continue
+            if is_hub(s) and ep.get("dev") and ep["dev"] not in devices:
+                ep["gone"] = True
+            elif isinstance(s.get(ep.get("src")), list):
+                ep["gone"] = True
         return new_eps
+
+    def _register_devices(self, serial: str, s: dict) -> None:
+        """Keep Home Assistant's device list in step: the unit, and behind a hub
+        each Zigbee device."""
+        registry = dr.async_get(self.hass)
+        for dev in (None, *zigbee_devices(s)):
+            info = self.device_info(serial, dev)
+            key = next(iter(info["identifiers"]))
+            if self._registered.get(key) == info:
+                continue
+            self._registered[key] = info
+            behind: dict[str, Any] = {}
+            if dev and _VIA_ID:
+                behind = {"via_device_id": self.units[serial]["device_id"]}
+            elif dev:
+                behind = {"via_device": (DOMAIN, serial)}
+            device = registry.async_get_or_create(
+                config_entry_id=self.entry.entry_id, **info, **behind
+            )
+            if not dev:
+                self.units[serial]["device_id"] = device.id
+
+    def device_info(self, serial: str, dev: str | None = None) -> DeviceInfo:
+        unit = self.units.get(serial, {})
+        z = unit.get("devices", {}).get(dev) if dev else None
+        if z is None:
+            return DeviceInfo(
+                identifiers={(DOMAIN, serial)},
+                name=unit.get("name") or serial,
+                manufacturer=MANUFACTURER,
+                model=unit.get("board") or "Unit",
+                sw_version=unit.get("fw") or None,
+                serial_number=serial,
+            )
+        return DeviceInfo(
+            identifiers={(DOMAIN, f"{serial}:{dev}")},
+            name=z.get("n") or z.get("md") or dev,
+            manufacturer=z.get("mf") or None,
+            model=z.get("md") or None,
+            sw_version=z.get("fw") or None,
+        )
+
+    @callback
+    def forget(self, serial: str, dev: str | None = None) -> bool:
+        """Drop a unit, or a Zigbee device behind one, that the user deletes.
+        False while it is still there."""
+        unit = self.units.get(serial, {})
+        if dev in unit.get("devices", {}) if dev else self.is_online(serial):
+            return False
+        self.endpoints = {
+            k: ep for k, ep in self.endpoints.items()
+            if ep["serial"] != serial or (dev and ep.get("dev") != dev)
+        }
+        if not dev:
+            self.units.pop(serial, None)
+        # Should it come back, it is registered again.
+        self._registered = {
+            k: v for k, v in self._registered.items()
+            if not (k[1] == f"{serial}:{dev}" if dev else k[1].split(":")[0] == serial)
+        }
+        return True
 
     @callback
     def _dispatch_update(self) -> None:
         async_dispatcher_send(self.hass, SIGNAL_UPDATE.format(self.entry.entry_id))
 
     # ── helpers used by entities ─────────────────────────────────────────────
-    def is_online(self, serial: str) -> bool:
-        return bool(self.units.get(serial, {}).get("online"))
-
-    def unit_info(self, serial: str) -> dict:
-        return self.units.get(serial, {})
+    def is_online(self, serial: str, dev: str | None = None) -> bool:
+        """Can the unit be reached, and the Zigbee device [dev] behind it."""
+        unit = self.units.get(serial, {})
+        if self.control_path(serial) != "local" and not (self._cloud and unit.get("online")):
+            return False
+        return not dev or unit.get("devices", {}).get(dev, {}).get("on") is not False
 
     def control_path(self, serial: str) -> str:
         """Which channel a command to this unit will currently take."""
@@ -371,6 +372,7 @@ class LocalLink:
                 ) as ws:
                     self._ws = ws
                     self.connected = True
+                    self._hub._dispatch_update()
                     delay = 2
                     _LOGGER.debug("ATSmart local link up: %s (%s)", self.serial, self.ip)
                     async for msg in ws:
@@ -387,6 +389,8 @@ class LocalLink:
             finally:
                 self.connected = False
                 self._ws = None
+                if not self._stop:
+                    self._hub._dispatch_update()
             if self._stop:
                 break
             await asyncio.sleep(delay)

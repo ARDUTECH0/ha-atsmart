@@ -1,51 +1,43 @@
-"""Binary sensor platform for ATSmart (digital / contact sensors)."""
+"""Binary sensor platform for ATSmart: doors, motion, smoke, leaks and inputs."""
 
 from __future__ import annotations
 
 from homeassistant.components.binary_sensor import (
-    BinarySensorDeviceClass,
+    BinarySensorDeviceClass as C,
     BinarySensorEntity,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, SIGNAL_NEW_ENDPOINTS
-from .entity import ATSmartEntity
-from .hub import ATSmartHub
+from .entity import ATSmartEntity, add_platform
+
+KINDS: dict[str, C | None] = {
+    "contact": C.OPENING, "door": C.DOOR, "motion": C.MOTION, "smoke": C.SMOKE,
+    "leak": C.MOISTURE, "gas": C.GAS, "vibration": C.VIBRATION, "alarm": C.SAFETY,
+    "tamper": C.TAMPER, "thirsty": C.PROBLEM, "tank": None,
+}
+_ICONS = {"thirsty": "mdi:watering-can-outline", "tank": "mdi:water"}
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    hub: ATSmartHub = hass.data[DOMAIN][entry.entry_id]
-    known: set[str] = set()
-
-    @callback
-    def _add(endpoints: list[dict]) -> None:
-        new = [
-            ATSmartBinarySensor(hub, entry, ep)
-            for ep in endpoints
-            if ep["kind"] == "contact" and ep["id"] not in known
-        ]
-        for ep in endpoints:
-            if ep["kind"] == "contact":
-                known.add(ep["id"])
-        if new:
-            async_add_entities(new)
-
-    _add(list(hub.endpoints.values()))
-    entry.async_on_unload(
-        async_dispatcher_connect(
-            hass, SIGNAL_NEW_ENDPOINTS.format(entry.entry_id), _add
-        )
-    )
+    add_platform(hass, entry, async_add_entities, KINDS, ATSmartBinarySensor)
 
 
 class ATSmartBinarySensor(ATSmartEntity, BinarySensorEntity):
-    _attr_device_class = BinarySensorDeviceClass.OPENING
+    def __init__(self, hub, entry, endpoint) -> None:
+        kind = endpoint["kind"]
+        self._attr_device_class = KINDS[kind]
+        if kind in _ICONS:
+            self._attr_icon = _ICONS[kind]
+        if kind == "tamper":
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        super().__init__(hub, entry, endpoint)
 
     @property
-    def is_on(self) -> bool:
-        return bool(self._ep.get("detected"))
+    def is_on(self) -> bool | None:
+        """None when the sensor has not said yet: "no smoke" is not a guess."""
+        return self._ep.get("detected")

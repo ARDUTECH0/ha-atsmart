@@ -71,5 +71,13 @@ class Sign(unittest.TestCase):
         self.assertNotIn("nc", json.loads(s.sign("B", {})["body"]))
 
 
+class Lan(unittest.TestCase):
+    def test_only_home_addresses(self):
+        for good in ("192.168.1.20", "10.0.0.5", "172.16.4.4"):
+            self.assertTrue(protocol.is_lan_address(good), good)
+        for bad in ("8.8.8.8", "127.0.0.1", "192.168.1.20:80", "a.local", "", None, 5):
+            self.assertFalse(protocol.is_lan_address(bad), bad)
+
+
 if __name__ == "__main__":
     unittest.main()

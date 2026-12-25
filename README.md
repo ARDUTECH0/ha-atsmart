@@ -11,8 +11,10 @@ YAML, no manual entity setup, no blank/empty config.
   the unit is on the same network, and falls back to the cloud when you're away.
 - ✅ **Account-scoped** — you only ever see *your* devices. Nothing from other
   accounts can appear or interfere.
-- ✅ Switches (relays), dimmable lights, fans, RGB lights, shutters/curtains
-  (covers), temperature & humidity, analog and contact/door sensors.
+- ✅ **Every KUSH SMART device** — switches, dimmers, fans, RGB, curtains, door
+  locks, air conditioners and learned remotes, power strips and meters, the
+  planter, and everything behind a Zigbee hub.
+- ✅ **A ready dashboard** that keeps itself up to date.
 
 ## Installation
 
@@ -38,15 +40,34 @@ your account's topics only, and builds entities from each unit's live state. Whe
 unit reports a LAN IP, the integration also opens a local WebSocket to it and
 prefers that path for instant control.
 
-| Device                | Home Assistant entity            |
-| --------------------- | -------------------------------- |
-| Relay                 | `switch`                         |
-| Dimmer / Fan          | `light` (brightness)             |
-| RGB / WS2812          | `light` (RGB)                    |
-| Shutter / curtain     | `cover` (open / close / stop)    |
-| DHT sensor            | `sensor` temperature + humidity  |
-| Analog sensor         | `sensor`                         |
-| Digital / door sensor | `binary_sensor` (opening)        |
+| Device | In Home Assistant |
+| --- | --- |
+| Relay | `switch` |
+| Dimmer | `light` (brightness) |
+| RGB / WS2812 | `light` (colour and brightness) |
+| Fan | `fan` (speed) |
+| Curtain / shutter | `cover` (open, close, stop; position when the curtain knows it) |
+| Door lock | `lock`, with door, battery and tamper |
+| Air conditioner (IR hub) | `climate`, with the keys you taught it |
+| Learned remote keys | `button` |
+| IR hub ring | `light` |
+| Temperature, humidity, light, air quality... | `sensor` |
+| Door, motion, smoke, leak, gas, vibration | `binary_sensor` |
+| Power strip / meter | `sensor` (V, A, W, kWh: fits the Energy page) |
+| Zigbee device | A device of its own behind the hub, with battery and signal |
+
+A curtain learns its position after it is opened all the way and closed all the
+way once, without stopping it.
+
+## Dashboard
+
+Press **Create dashboard** on the *KUSH SMART* device once: it shows the few lines
+to add to `configuration.yaml`. After that new devices are added to it on their own.
+
+## Upgrading from 1.4 or older
+
+Fans used to be lights. They are now real fans, so `light.<fan>` becomes
+`fan.<fan>`: change it in the automations and cards that use it.
 
 ## Advanced
 

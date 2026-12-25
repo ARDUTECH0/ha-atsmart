@@ -1,4 +1,4 @@
-"""Light platform for ATSmart (dimmers, fans-as-light, and RGB)."""
+"""Light platform for ATSmart (dimmers, RGB, and the light ring of an IR hub)."""
 
 from __future__ import annotations
 
@@ -9,102 +9,126 @@ from homeassistant.components.light import (
     LightEntity,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, SIGNAL_NEW_ENDPOINTS
-from .entity import ATSmartEntity
-from .hub import ATSmartHub
+from .entity import ATSmartEntity, add_platform
 
-LIGHT_KINDS = ("light", "color")
+KINDS = {}
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    hub: ATSmartHub = hass.data[DOMAIN][entry.entry_id]
-    known: set[str] = set()
-
-    @callback
-    def _add(endpoints: list[dict]) -> None:
-        new = [
-            ATSmartLight(hub, entry, ep)
-            for ep in endpoints
-            if ep["kind"] in LIGHT_KINDS and ep["id"] not in known
-        ]
-        for ep in endpoints:
-            if ep["kind"] in LIGHT_KINDS:
-                known.add(ep["id"])
-        if new:
-            async_add_entities(new)
-
-    _add(list(hub.endpoints.values()))
-    entry.async_on_unload(
-        async_dispatcher_connect(
-            hass, SIGNAL_NEW_ENDPOINTS.format(entry.entry_id), _add
-        )
+    add_platform(
+        hass, entry, async_add_entities, KINDS,
+        lambda hub, entry, ep: KINDS[ep["kind"]](hub, entry, ep),
     )
 
 
 class ATSmartLight(ATSmartEntity, LightEntity):
-    def __init__(self, hub, entry, endpoint) -> None:
-        super().__init__(hub, entry, endpoint)
-        if endpoint["kind"] == "color":
-            self._attr_color_mode = ColorMode.RGB
-            self._attr_supported_color_modes = {ColorMode.RGB}
-        else:
-            self._attr_color_mode = ColorMode.BRIGHTNESS
-            self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
-
     @property
     def is_on(self) -> bool:
         return bool(self._ep.get("on"))
 
-    @property
-    def brightness(self) -> int | None:
-        ep = self._ep
-        if ep.get("kind") == "color":
-            return None
-        # Board reports 0..100; HA wants 0..255.
-        return round((ep.get("brightness") or 0) * 2.55)
+
+class Dimmer(ATSmartLight):
+    """A level from 0 to 100, where 0 is off."""
+
+    _attr_color_mode = ColorMode.BRIGHTNESS
+    _attr_supported_color_modes = {ColorMode.BRIGHTNESS}
+    _last = 100
 
     @property
-    def rgb_color(self) -> tuple[int, int, int] | None:
-        ep = self._ep
-        if ep.get("kind") != "color":
-            return None
-        c = ep.get("rgb") or [0, 0, 0]
-        return (int(c[0]), int(c[1]), int(c[2]))
+    def brightness(self) -> int:
+        return round((self._ep.get("brightness") or 0) * 2.55)
+
+    def _keep_level(self) -> None:
+        self._last = self._ep.get("brightness") or self._last
+
+    async def _set(self, level: int) -> None:
+        self._hub.optimistic(self._id, on=level > 0, brightness=level)
+        await self._send({"dim": {str(self._ep["chan_index"]): level}})
 
     async def async_turn_on(self, **kwargs) -> None:
-        ep = self._ep
-        idx = str(ep["chan_index"])
-        if ep.get("kind") == "color":
-            rgb = kwargs.get(ATTR_RGB_COLOR)
-            if rgb is None:
-                rgb = self.rgb_color
-                if not rgb or sum(rgb) == 0:
-                    rgb = (255, 255, 255)
-            self._hub.optimistic(self._id, on=True, rgb=list(rgb))
-            await self._hub.async_send(self._serial, {"rgb": {idx: list(rgb)}})
-            return
-        # Dimmer/fan: convert HA 0..255 brightness to the board's 0..100.
         if ATTR_BRIGHTNESS in kwargs:
-            level = max(1, round(kwargs[ATTR_BRIGHTNESS] / 2.55))
+            await self._set(max(1, round(kwargs[ATTR_BRIGHTNESS] / 2.55)))
         else:
-            level = ep.get("brightness") or 100
-        key = "fan" if ep.get("fan") else "dim"
-        self._hub.optimistic(self._id, on=True, brightness=level)
-        await self._hub.async_send(self._serial, {key: {idx: level}})
+            await self._set(self._ep.get("brightness") or self._last)
 
     async def async_turn_off(self, **kwargs) -> None:
-        ep = self._ep
-        idx = str(ep["chan_index"])
-        if ep.get("kind") == "color":
-            self._hub.optimistic(self._id, on=False, rgb=[0, 0, 0])
-            await self._hub.async_send(self._serial, {"rgb": {idx: [0, 0, 0]}})
-        else:
-            key = "fan" if ep.get("fan") else "dim"
-            self._hub.optimistic(self._id, on=False, brightness=0)
-            await self._hub.async_send(self._serial, {key: {idx: 0}})
+        await self._set(0)
+
+
+class Rgb(ATSmartLight):
+    """Three numbers, colour and brightness in one: black is off."""
+
+    _attr_color_mode = ColorMode.RGB
+    _attr_supported_color_modes = {ColorMode.RGB}
+    _last = (255, 255, 255)
+
+    @property
+    def _raw(self) -> tuple[int, int, int]:
+        """What it shows, or showed when it was last on."""
+        now = tuple(self._ep.get("rgb") or (0, 0, 0))
+        return now if sum(now) else self._last
+
+    @property
+    def brightness(self) -> int:
+        return max(self._ep.get("rgb") or (0,))
+
+    @property
+    def rgb_color(self) -> tuple[int, int, int]:
+        top = max(self._raw)
+        return tuple(round(c * 255 / top) for c in self._raw)
+
+    def _keep_level(self) -> None:
+        self._last = self._raw
+
+    async def _set(self, rgb: tuple[int, int, int]) -> None:
+        self._hub.optimistic(self._id, on=sum(rgb) > 0, rgb=list(rgb))
+        await self._send({"rgb": {str(self._ep["chan_index"]): list(rgb)}})
+
+    async def async_turn_on(self, **kwargs) -> None:
+        color = kwargs.get(ATTR_RGB_COLOR, self.rgb_color)
+        level = kwargs.get(ATTR_BRIGHTNESS, max(self._raw))
+        await self._set(tuple(round(c * level / 255) for c in color))
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._set((0, 0, 0))
+
+
+class Ring(ATSmartLight):
+    """The ring keeps its colour, its brightness and whether it is on apart."""
+
+    _attr_color_mode = ColorMode.RGB
+    _attr_supported_color_modes = {ColorMode.RGB}
+    _attr_icon = "mdi:circle-outline"
+
+    @property
+    def brightness(self) -> int:
+        return self._ep.get("brightness") or 0
+
+    @property
+    def rgb_color(self) -> tuple[int, int, int]:
+        return tuple(self._ep.get("rgb") or (255, 255, 255))
+
+    async def _set(self, **changes) -> None:
+        self._hub.optimistic(self._id, **changes)
+        await self._send({"ring": {("color" if k == "rgb" else k): v for k, v in changes.items()}})
+
+    async def async_turn_on(self, **kwargs) -> None:
+        changes: dict = {"on": True}
+        if ATTR_BRIGHTNESS in kwargs:
+            changes["brightness"] = kwargs[ATTR_BRIGHTNESS]
+        elif not self.brightness:
+            changes["brightness"] = 128
+        if ATTR_RGB_COLOR in kwargs:
+            changes["rgb"] = list(kwargs[ATTR_RGB_COLOR])
+        await self._set(**changes)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._set(on=False)
+
+
+KINDS.update(light=Dimmer, color=Rgb, ring=Ring)

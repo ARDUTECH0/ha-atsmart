@@ -14,14 +14,13 @@ import logging
 
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceEntryType
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, MANUFACTURER, SIGNAL_NEW_ENDPOINTS
-from .entity import ATSmartEntity
+from .const import DOMAIN, MANUFACTURER
+from .entity import ATSmartEntity, add_platform
 from .hub import ATSmartHub
 
 _LOGGER = logging.getLogger(__name__)
@@ -30,36 +29,13 @@ _LOGGER = logging.getLogger(__name__)
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    hub: ATSmartHub = hass.data[DOMAIN][entry.entry_id]
-
-    async_add_entities([ATSmartDashboardButton(hub, entry)])
-
-    known: set[str] = set()
-
-    @callback
-    def _add(endpoints: list[dict]) -> None:
-        new = [
-            ATSmartButton(hub, entry, ep)
-            for ep in endpoints
-            if ep["kind"] == "button" and ep["id"] not in known
-        ]
-        for ep in endpoints:
-            if ep["kind"] == "button":
-                known.add(ep["id"])
-        if new:
-            async_add_entities(new)
-
-    _add(list(hub.endpoints.values()))
-    entry.async_on_unload(
-        async_dispatcher_connect(
-            hass, SIGNAL_NEW_ENDPOINTS.format(entry.entry_id), _add
-        )
-    )
+    async_add_entities([ATSmartDashboardButton(hass.data[DOMAIN][entry.entry_id], entry)])
+    add_platform(hass, entry, async_add_entities, ("button",), ATSmartButton)
 
 
 class ATSmartButton(ATSmartEntity, ButtonEntity):
     async def async_press(self) -> None:
-        await self._hub.async_send(self._serial, {"send": self._ep["send_name"]})
+        await self._send({"send": self._ep["send_name"]})
 
 
 class ATSmartDashboardButton(ButtonEntity):
@@ -125,8 +101,8 @@ class ATSmartDashboardButton(ButtonEntity):
                     "```\n\n"
                     "\"KUSH SMART\" then shows up in the sidebar on its own, "
                     "and reads this file live — no copy/paste, and no need to "
-                    "repeat this step. Press this button again any time you "
-                    "add a device; the dashboard picks it up on its own."
+                    "repeat this step. Devices you add later are put in it on "
+                    "their own."
                 ),
             },
         )

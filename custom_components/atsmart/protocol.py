@@ -16,7 +16,21 @@ import hmac
 import json
 import secrets
 import time
+from ipaddress import IPv4Address, IPv4Network
 from typing import Any
+
+_LAN = [IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+
+
+def is_lan_address(address: object) -> bool:
+    """Whether this is an address on a home network, and nothing else. Units report
+    their own address, so it is checked before connecting to it."""
+    try:
+        ip = IPv4Address(str(address))
+    except ValueError:
+        return False
+    return any(ip in network for network in _LAN)
+
 
 _KEYS = {
     "project": "pj", "board": "bd", "status": "s", "names": "nm", "states": "st",
@@ -28,7 +42,7 @@ _ITEMS = {
     "dimmers": {"index": "i", "name": "n", "value": "v"},
     "fans": {"index": "i", "name": "n", "value": "v"},
     "rgbs": {"index": "i", "name": "n", "color": "co"},
-    "shutters": {"index": "i", "name": "n", "state": "s"},
+    "shutters": {"index": "i", "name": "n", "state": "s", "position": "p"},
     "sensors": {"index": "i", "name": "n", "type": "t", "temp": "tp",
                 "hum": "hm", "value": "v"},
     "buttons": {"name": "n"},

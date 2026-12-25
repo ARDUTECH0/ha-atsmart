@@ -5,6 +5,10 @@ on:
   pull_request:
   schedule:
     - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   hassfest:
@@ -25,3 +29,10 @@ jobs:
           # The brand lives in home-assistant/brands#10596; until it merges the
           # brands check can't pass. Remove this line once the PR is merged.
           ignore: brands
+
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s tests
